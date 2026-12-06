@@ -5,8 +5,10 @@ BarWidget {
   id: root
   moduleName: "oma.wheel"
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // Square in either bar orientation: the icon slot runs along the bar,
+  // and the widget fills the bar's thickness across it.
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
 
   BarIconButton {
     id: button

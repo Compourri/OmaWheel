@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "WheelModel.js" as WheelModel
 
@@ -171,19 +172,19 @@ Item {
 
   // Theme-conscious surfaces: every color comes from the central
   // [menu] section via Color.qml, geometry from Style tokens.
-  property color background: Color.menu.background
-  property color foreground: Color.menu.text
-  property color border: Color.menu.border
-  property color scrim: Color.menu.scrim
-  property color selectedBackground: Color.menu.selectedBackground
-  property color selectedText: Color.menu.selectedText
-  property color selectedBorder: Color.menu.selectedBorder
-  property color accent: Color.accent
+  property color background: Commons.Color.menu.background
+  property color foreground: Commons.Color.menu.text
+  property color border: Commons.Color.menu.border
+  property color scrim: Commons.Color.menu.scrim
+  property color selectedBackground: Commons.Color.menu.selectedBackground
+  property color selectedText: Commons.Color.menu.selectedText
+  property color selectedBorder: Commons.Color.menu.selectedBorder
+  property color accent: Commons.Color.accent
   // Hover fill: the theme's selected-background hue at wheel opacity.
   // (The stock-selected roles compose to near-transparent on some
   // themes, which made hover look like it vanished.) Stays theme-driven:
   // switching themes re-tints the wheel with no code change.
-  property color selectionFill: Util.alpha(Color.flatColor(Color.pick("menu.selected-background", "#003e50"), "#003e50"), 0.85)
+  property color selectionFill: Util.alpha(Commons.Color.flatColor(Commons.Color.pick("menu.selected-background", "#003e50"), "#003e50"), 0.85)
 
   // Content color on top of a fill. No theme token exists for "text on
   // fill", so pick whichever of background/foreground contrasts more
@@ -2933,7 +2934,7 @@ Item {
               visible: root.editorError !== ""
               textFormat: Text.PlainText
               text: root.editorError
-              color: Color.urgent
+              color: Commons.Color.urgent
               font.family: Style.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.Wrap
