@@ -329,6 +329,7 @@ Item {
   }
 
   function openRoute(initialMenu) {
+    root.disarmLaunchExit()
     root.traceEvent("openRoute in=" + String(initialMenu) + " rowsLoaded=" + root.rowsLoaded)
     if (!root.rowsLoaded) {
       root.pendingRoute = String(initialMenu || "root")
@@ -620,6 +621,7 @@ Item {
   }
 
   function openDmenu(payload) {
+    root.disarmLaunchExit()
     root.requestSerial += 1
     root.mode = payload.mode === "input" ? "input" : "select"
     root.dmenuPrompt = String(payload.prompt || (root.mode === "input"
@@ -666,6 +668,7 @@ Item {
   }
 
   function openKeybindings() {
+    root.disarmLaunchExit()
     root.requestSerial += 1
     root.mode = "keybindings"
     root.dmenuPrompt = root.keybindingsTitle()
@@ -766,6 +769,20 @@ Item {
     root.launchLabel = root.labelFor(entry)
     root.launchFlashing = true
     exitAnim.restart()
+  }
+
+  // A summon that lands while the launch exit is mid-flight (the plugin
+  // picker a Setup > Plugins wedge action summons back inside the 190ms
+  // exit window) must not inherit the pending exit: without this, exitAnim's
+  // onFinished fires cancel() on the fresh request and the picker closes the
+  // instant it appears. stop() never emits finished, so no late cancel()
+  // fires; restore the visuals the animation was mid-way through fading.
+  function disarmLaunchExit() {
+    if (!root.launchFlashing) return
+    exitAnim.stop()
+    root.launchFlashing = false
+    wheelHolder.scale = 1
+    wheelHolder.opacity = 1
   }
 
   function pressWedge(index) {
@@ -1907,6 +1924,7 @@ Item {
   }
 
   function openEditor() {
+    root.disarmLaunchExit()
     // A late dmenu result write must not close the editor opened after it.
     root.requestSerial += 1
     if (!root.rowsLoaded) { root.editorPending = true; root.opened = true; return }
