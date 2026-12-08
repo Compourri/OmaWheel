@@ -71,8 +71,8 @@ for their providers.
 ## Install
 
 ```bash
-# 1. Clone as a user plugin (folder name must match manifest id)
-git clone https://github.com/Compourri/OmaWheel ~/.config/omarchy/plugins/oma.wheel
+# 1. Install as a user plugin (the folder name matches manifest id)
+omarchy plugin add https://github.com/Compourri/OmaWheel
 
 # 2. Rescan + enable. OmaWheel declares omarchy.clonedFrom=omarchy.menu,
 # so enabling it hides the stock menu (and restores it on disable).
