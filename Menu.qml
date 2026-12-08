@@ -35,21 +35,54 @@ Item {
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
   property var shell: null
   property var manifest: null
+  // Providers can enumerate before the host injects `shell`; once it lands,
+  // decide whether the private icon index is needed (see refreshIconIndex).
+  onShellChanged: if (root.shell) root.refreshIconIndex()
 
   // ---- lifecycle (standard menu plugin surface) ----
   function open(payloadJson) {
     var payload = ({})
     try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
     if (payload.edit === true) { root.openEditor(); return }
+    if (payload.mode === "keybindings") { root.openKeybindings(); return }
+    if (payload.mode === "select" || payload.mode === "input") { root.openDmenu(payload); return }
     root.openRoute(payload.initialMenu || payload.menu || "root")
   }
   function close() { root.cancel() }
   function refresh() {
     defaultMenuFile.reload()
     userMenuFile.reload()
+    root.refreshKeybindings()
     return "ok"
   }
   function ping() { return "ok" }
+
+  function debugOpenState() {
+    return JSON.stringify({
+      mode: root.mode,
+      opened: root.opened,
+      rowsLoaded: root.rowsLoaded,
+      dmenuActive: root.dmenuActive,
+      dmenuRows: root.dmenuRows.length,
+      dmenuOptions: root.dmenuOptions.length,
+      dmenuMultiple: root.dmenuMultiple,
+      dmenuOnChange: root.dmenuOnChange.length,
+      dmenuSelected: root.dmenuSelected.length,
+      dmenuChangeKey: root.dmenuChangeKey,
+      query: root.dmenuQuery,
+      requestActive: root.requestActive,
+      selectionFile: root.selectionFile,
+      doneFile: root.doneFile,
+      menuT: root.menuT,
+      wheelSize: root.wheelSize,
+      currentRows: root.currentRows.length,
+      panelVisible: panel.visible,
+      panelWidth: panel.width,
+      panelHeight: panel.height,
+      scrim: String(root.scrim),
+      rows: root.currentRows.map(function(r) { return r.id + "|" + r.label + "|" + r.icon })
+    })
+  }
 
   // No-UI diagnostic for the apps provider chain. Callable via:
   // omarchy-shell shell call oma.wheel debugApps x
@@ -94,6 +127,7 @@ Item {
       recentMenuPresent: !!root.items["recent"],
       iconIndexSize: Object.keys(root.iconIndex || {}).length,
       iconIndexScanned: root.iconIndexScanned,
+      iconIndexGraceElapsed: root.iconIndexGraceElapsed,
       hiddenConfigured: Object.keys(root.configuredHiddenEntryIds || {}).length,
       hiddenDesktop: Object.keys(root.desktopHiddenEntryIds || {}).length,
       procRunning: providerProc.running,
@@ -132,7 +166,43 @@ Item {
   property int providerRevision: 0
   property var whenResults: ({})
   property var checkedResults: ({})
+  property var disabledResults: ({})
   property bool guardsPending: false
+
+  // ---- dmenu surface (select / input) + keybindings list ----
+  // The stock menu owns omarchy-menu-select/input/keybindings. A clone that
+  // replaces it has to answer the same payloads or every caller of those
+  // helpers (input methods, broadcast, typing setup, SUPER+K) falls back to
+  // a missing menu. The wheel stays the default mode; this is a plain list
+  // rendered from the same theme tokens, never a change to the wheel itself.
+  property string mode: "menu"
+  readonly property bool dmenuActive: mode === "select" || mode === "input" || mode === "keybindings"
+  property string dmenuPrompt: ""
+  property var dmenuOptions: []
+  property string dmenuQuery: ""
+  property var dmenuRows: []
+  property int dmenuIndex: 0
+  property bool dmenuMultiple: false
+  property var dmenuSelected: []
+  // What the last confirmed --on-change applied; a failed change returns here.
+  property var dmenuSaved: []
+  property string dmenuChangeKey: ""
+  property var dmenuOnChange: []
+  property string selectionFile: ""
+  property string doneFile: ""
+  property int dmenuWidth: 300
+  property int dmenuMaxHeight: 0
+  property bool requestActive: false
+  property int requestSerial: 0
+  property int applySerial: 0
+  property string keybindingsRaw: ""
+  property var keybindingsEntries: []
+  property var keybindingsOptions: []
+  property bool keybindingsLoaded: false
+  property bool keybindingsRefreshPending: false
+  // Edits made through the key handler (Backspace, Ctrl+U, Esc) have to reach
+  // the text input too; IME/typed edits already arrive from the input.
+  onDmenuQueryChanged: if (dmenuFilterInput && dmenuFilterInput.text !== dmenuQuery) dmenuFilterInput.text = dmenuQuery
 
   // ---- wheel state ----
   property int hoveredIndex: -1
@@ -326,6 +396,8 @@ Item {
 
   function openExistingMenu(id) {
     root.traceEvent("openExistingMenu id=" + id)
+    // Bump the serial so a late dmenu result write cannot close this session.
+    root.requestSerial += 1
     var chain = []
     var cursor = root.item(id)
     var guard = 0
@@ -342,6 +414,12 @@ Item {
     root.activeMenu = id
     root.hoveredIndex = -1
     root.pressedIndex = -1
+    root.mode = "menu"
+    root.requestActive = false
+    root.selectionFile = ""
+    root.doneFile = ""
+    root.dmenuQuery = ""
+    root.dmenuRows = []
     root.evaluateGuards()
     root.opened = true
     root.rebuildWheel()
@@ -356,8 +434,276 @@ Item {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
-  function cancel() {
+  // ---- dmenu / keybindings surface ----
+  // Row height mirrors the wheel's theme-driven sizing rather than a fixed
+  // pixel value, so the list matches whatever the theme does.
+  readonly property int dmenuRowHeight: Math.max(Style.space(36), Style.font.body + Style.space(14))
+
+  function dmenuRowsHeight() {
+    var count = root.dmenuRows.length
+    var height = count * root.dmenuRowHeight
+    var cap = root.dmenuMaxHeight > 0 ? Style.space(root.dmenuMaxHeight) : Style.space(420)
+    return Math.min(height, cap)
+  }
+
+  function dmenuCardHeight() {
+    var base = Style.space(18) * 2 + Style.font.heading + Style.space(8) + Style.space(36)
+    if (root.mode !== "input") base += Style.space(10) + root.dmenuRowsHeight()
+    return base
+  }
+
+  function rebuildDmenuRows() {
+    if (root.mode === "input") {
+      root.dmenuRows = []
+      return
+    }
+
+    var rows = []
+    // A multi-select with --on-change applies each toggle immediately, so it
+    // needs no Apply row. Without --on-change the list is committed whole.
+    if (root.dmenuMultiple && root.dmenuOnChange.length === 0) {
+      rows.push({
+        itemId: "dmenu.apply",
+        label: Commons.I18n.t("common.apply", "Apply"),
+        detail: Commons.I18n.tn("menu.selectedCount", root.dmenuSelected.length, "%1 selected")
+          .arg(Commons.I18n.formatNumber(root.dmenuSelected.length)),
+        icon: "",
+        kind: "apply",
+        value: ""
+      })
+    }
+
+    var query = root.dmenuQuery.trim().toLowerCase()
+    for (var i = 0; i < root.dmenuOptions.length; i++) {
+      // An option is "<label>", "<glyph>\t<label>", or
+      // "<glyph>\t<label>\t<subtext>". The glyph never returns with the
+      // selection; the subtext renders under the label, filters alongside it,
+      // and returns with the selection as a stable key for same-named rows.
+      var parts = String(root.dmenuOptions[i] || "").split("\t")
+      var icon = parts.length > 1 ? parts.shift() : ""
+      var label = parts.shift() || ""
+      var detail = parts.join("\t")
+      if (query && label.toLowerCase().indexOf(query) < 0
+          && detail.toLowerCase().indexOf(query) < 0) continue
+      var value = WheelModel.dmenuValue(root.dmenuOptions[i])
+      rows.push({
+        itemId: "dmenu." + i,
+        label: label,
+        detail: detail,
+        icon: root.dmenuMultiple ? (root.dmenuSelected.indexOf(value) !== -1 ? "✓" : "○") : icon,
+        kind: "dmenu",
+        value: value
+      })
+    }
+
+    root.dmenuRows = rows
+    if (root.dmenuIndex >= rows.length) root.dmenuIndex = Math.max(0, rows.length - 1)
+    if (root.dmenuIndex < 0) root.dmenuIndex = 0
+    Qt.callLater(function() {
+      if (dmenuList) dmenuList.positionViewAtIndex(root.dmenuIndex, ListView.Contain)
+    })
+  }
+
+  function updateDmenuChecks() {
+    root.rebuildDmenuRows()
+  }
+
+  function stepDmenu(delta) {
+    var count = root.dmenuRows.length
+    if (count === 0) return
+    root.dmenuIndex = ((root.dmenuIndex + delta) % count + count) % count
+    Qt.callLater(function() {
+      if (dmenuList) dmenuList.positionViewAtIndex(root.dmenuIndex, ListView.Contain)
+    })
+  }
+
+  function activateDmenuRow(index) {
+    var picked = root.dmenuRows[index]
+    if (!picked) return
+
+    if (root.mode === "keybindings") {
+      var kbEntry = root.keybindingsEntries[Number(picked.itemId.substring(6))]
+      root.applySerial = root.requestSerial
+      root.opened = false
+      root.dmenuQuery = ""
+      root.mode = "menu"
+      if (kbEntry && kbEntry.dispatcher)
+        Util.execArgv(["omarchy-menu-keybindings", "--dispatch", kbEntry.dispatcher, kbEntry.arg])
+      return
+    }
+
+    if (root.dmenuMultiple) {
+      if (picked.itemId === "dmenu.apply") {
+        root.applyDmenuSelection(JSON.stringify(WheelModel.dmenuSelections(root.dmenuOptions, root.dmenuSelected)))
+        return
+      }
+      var optionIndex = Number(picked.itemId.substring(6))
+      var value = WheelModel.dmenuValue(root.dmenuOptions[optionIndex])
+      var selected = WheelModel.toggleDmenuSelection(selectionProc.requestedSelection(), value)
+      if (root.dmenuOnChange.length > 0) {
+        selectionProc.enqueue(selected)
+      } else {
+        root.dmenuSelected = selected
+        root.updateDmenuChecks()
+      }
+      return
+    }
+
+    root.applyDmenuSelection(picked.detail ? picked.label + "\t" + picked.detail : picked.label)
+  }
+
+  function activateDmenu() {
+    if (root.mode === "input") {
+      root.applyDmenuSelection(root.dmenuQuery)
+      return
+    }
+    if (root.dmenuRows.length > 0) root.activateDmenuRow(root.dmenuIndex)
+  }
+
+  function handleDmenuKey(event) {
+    if (event.key === Qt.Key_Escape) {
+      if (root.dmenuQuery) {
+        root.dmenuQuery = ""
+        root.rebuildDmenuRows()
+      } else {
+        root.cancel()
+      }
+      event.accepted = true
+      return
+    }
+    if (Util.editsFilter(event, root.dmenuQuery)) {
+      root.dmenuQuery = Util.editedFilter(event, root.dmenuQuery)
+      root.rebuildDmenuRows()
+      event.accepted = true
+      return
+    }
+    if (event.key === Qt.Key_Up) { root.stepDmenu(-1); event.accepted = true; return }
+    if (event.key === Qt.Key_Down || event.key === Qt.Key_Tab) { root.stepDmenu(1); event.accepted = true; return }
+    if (event.key === Qt.Key_PageUp) { root.stepDmenu(-6); event.accepted = true; return }
+    if (event.key === Qt.Key_PageDown) { root.stepDmenu(6); event.accepted = true; return }
+    if (event.key === Qt.Key_Backspace && !root.dmenuQuery) { root.cancel(); event.accepted = true; return }
+    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.activateDmenu(); event.accepted = true; return }
+  }
+
+  function applyDmenuSelection(value) {
+    root.applySerial = root.requestSerial
     root.opened = false
+    root.dmenuQuery = ""
+    root.finishRequest(value)
+    root.mode = "menu"
+  }
+
+  // Hand the answer back the way omarchy-menu-select/input expect it: the
+  // value (if any) into selectionFile, then an empty doneFile as the signal
+  // their poll loop waits on. A dismissed request writes only the signal, so
+  // the caller sees an empty file and exits non-zero.
+  function finishRequest(selection) {
+    if (!root.requestActive || !root.doneFile) {
+      root.opened = false
+      return
+    }
+
+    var activeSelectionFile = root.selectionFile
+    var activeDoneFile = root.doneFile
+    root.requestActive = false
+    root.selectionFile = ""
+    root.doneFile = ""
+
+    if (selection === null || selection === undefined) {
+      resultProc.command = ["bash", "-c", ": > " + Util.shellQuote(activeDoneFile)]
+    } else {
+      resultProc.command = ["bash", "-c",
+        "printf '%s\\n' " + Util.shellQuote(selection) + " > " + Util.shellQuote(activeSelectionFile)
+        + "; : > " + Util.shellQuote(activeDoneFile)]
+    }
+    resultProc.running = true
+  }
+
+  function openDmenu(payload) {
+    root.requestSerial += 1
+    root.mode = payload.mode === "input" ? "input" : "select"
+    root.dmenuPrompt = String(payload.prompt || (root.mode === "input"
+      ? Commons.I18n.t("menu.inputPrompt", "Input")
+      : Commons.I18n.t("menu.selectPrompt", "Select")))
+    root.dmenuOptions = Array.isArray(payload.options) ? payload.options : []
+    root.dmenuMultiple = root.mode === "select" && payload.multiple === true
+    root.dmenuOnChange = root.dmenuMultiple && Array.isArray(payload.onChange)
+      && payload.onChange.every(function(arg) { return typeof arg === "string" }) ? payload.onChange : []
+    root.dmenuChangeKey = String(payload.changeKey || JSON.stringify(root.dmenuOnChange))
+    root.dmenuSelected = WheelModel.dmenuSelections(root.dmenuOptions,
+      Array.isArray(payload.selected) ? payload.selected : [], root.dmenuOnChange.length > 0)
+    root.dmenuSaved = root.dmenuSelected
+    if (root.dmenuOnChange.length > 0)
+      root.dmenuSelected = WheelModel.dmenuSelections(root.dmenuOptions, selectionProc.requestedSelection(), true)
+    root.selectionFile = String(payload.selectionFile || "")
+    root.doneFile = String(payload.doneFile || "")
+    root.requestActive = !!root.doneFile
+    root.dmenuWidth = Math.max(1, Number(payload.width || 300))
+    root.dmenuMaxHeight = Math.max(0, Number(payload.maxHeight || 0))
+    root.dmenuQuery = ""
+    root.dmenuIndex = 0
+    root.activeMenu = "root"
+    root.navStack = []
+    root.opened = true
+    root.rebuildDmenuRows()
+    Qt.callLater(function() { dmenuFilterInput.forceActiveFocus() })
+  }
+
+  function keybindingsTitle() {
+    var entry = root.item("learn.keybindings")
+    return (entry && entry.label) ? entry.label : "Keybindings"
+  }
+
+  function refreshKeybindings() {
+    if (keybindingsProc.running) {
+      root.keybindingsRefreshPending = true
+      return
+    }
+    root.keybindingsRefreshPending = false
+    keybindingsProc.collected = ""
+    keybindingsProc.command = ["omarchy-menu-keybindings", "--records"]
+    keybindingsProc.running = true
+  }
+
+  function openKeybindings() {
+    root.requestSerial += 1
+    root.mode = "keybindings"
+    root.dmenuPrompt = root.keybindingsTitle()
+    root.dmenuOptions = root.keybindingsOptions
+    root.dmenuMultiple = false
+    root.dmenuOnChange = []
+    root.dmenuChangeKey = ""
+    root.dmenuSelected = []
+    root.dmenuSaved = []
+    root.selectionFile = ""
+    root.doneFile = ""
+    root.requestActive = false
+    root.dmenuWidth = 800
+    root.dmenuMaxHeight = 500
+    root.dmenuQuery = ""
+    root.dmenuIndex = 0
+    root.activeMenu = "root"
+    root.navStack = []
+    root.opened = true
+    root.rebuildDmenuRows()
+    root.refreshKeybindings()
+    Qt.callLater(function() { dmenuFilterInput.forceActiveFocus() })
+  }
+
+  function cancel() {
+    if (root.dmenuActive) root.finishRequest(null)
+    root.mode = "menu"
+    root.opened = false
+    root.dmenuQuery = ""
+    root.dmenuRows = []
+    root.dmenuIndex = 0
+    root.dmenuSelected = []
+    root.dmenuSaved = []
+    root.dmenuOnChange = []
+    root.dmenuOptions = []
+    root.selectionFile = ""
+    root.doneFile = ""
+    root.requestActive = false
     exitAnim.stop()
     menuAnim.stop()
     root.menuT = 1
@@ -441,6 +787,7 @@ Item {
 
   function activateEntry(entry) {
     if (!entry || root.launchFlashing) return
+    if (root.isDisabled(entry)) return
     if (entry.kind === "menu" || entry.kind === "link") {
       var target = entry.kind === "link" ? entry.target : entry.id
       root.setActiveMenu(target || entry.id, true)
@@ -510,7 +857,12 @@ Item {
     return WheelModel.isVisible(root.items, root.itemOrder, root.whenResults, entry)
   }
   function labelFor(entry) {
-    return WheelModel.labelFor(entry, root.checkedResults)
+    return WheelModel.labelFor(entry, root.checkedResults, root.disabledResults)
+  }
+  // A `disabled:` row is software the machine already has: it stays on the
+  // ring so the list it belongs to reads whole, but it cannot be picked.
+  function isDisabled(entry) {
+    return WheelModel.isDisabled(root.disabledResults, entry)
   }
 
   function rebuildWheel() {
@@ -780,7 +1132,41 @@ Item {
     "power-profiles": {
       script: "current=$(powerprofilesctl get 2>/dev/null); omarchy-powerprofiles-list 2>/dev/null | while read -r p; do [[ -z $p ]] && continue; printf '%s\\t%s\\t%s\\n' \"$p\" \"$p\" \"$current\"; done",
       icon: "\udb81\udc0b",
+      // Profile names are powerprofilesctl ids; only the label is translated,
+      // and the id stays searchable through the row value.
+      labelFor: function(value) {
+        if (value === "power-saver") return Commons.I18n.t("menu.powerProfilePowerSaver")
+        if (value === "balanced") return Commons.I18n.t("menu.powerProfileBalanced")
+        if (value === "performance") return Commons.I18n.t("menu.powerProfilePerformance")
+        return value
+      },
       actionFor: function(value) { return "omarchy-powerprofiles-set autodetect " + Util.shellQuote(value) }
+    },
+    // Installed kernels. The names are package names, identical in every
+    // language, so no label translation: the checkmark marks the running one.
+    "kernels": {
+      script: "current=$(omarchy-kernel get 2>/dev/null); omarchy-kernel list 2>/dev/null | while read -r k; do [[ -z $k ]] && continue; printf '%s\\t%s\\t%s\\n' \"$k\" \"$k\" \"$current\"; done",
+      icon: "\uf17c",
+      volatile: true,
+      actionFor: function(value) { return "omarchy-kernel set " + Util.shellQuote(value) }
+    },
+    // systemd-boot's snapshot entries, newest first, as omarchy-boot-sync
+    // published them. Picking one boots it once; it can be restored from there.
+    // On Limine, omarchy-snapshot list asks sudo for snapper's table, which a
+    // menu has no terminal for.
+    "snapshots": {
+      script: "[[ $(omarchy-boot-backend) == systemd-boot ]] || exit 0; omarchy-snapshot list 2>/dev/null | while IFS=$'\\t' read -r n title; do [[ -z $n ]] && continue; printf '%s\\t%s\\t\\n' \"$title\" \"$n\"; done",
+      icon: "\udb80\udc6f",
+      volatile: true,
+      actionFor: function(value) { return "omarchy-launch-floating-terminal-with-presentation omarchy-snapshot boot " + Util.shellQuote(value) }
+    },
+    // Rows carry a fourth field (the English name) so searching "danish"
+    // finds the row labeled with its native name.
+    "languages": {
+      script: "current=$(omarchy-language 2>/dev/null); omarchy-language list 2>/dev/null | while IFS=$'\\t' read -r name code english; do [[ -z $code ]] && continue; printf '%s\\t%s\\t%s\\t%s\\n' \"$name\" \"$code\" \"$current\" \"$english\"; done",
+      icon: "\uf1ab",
+      volatile: true,
+      actionFor: function(value) { return "omarchy-language " + Util.shellQuote(value) }
     }
   })
 
@@ -867,9 +1253,12 @@ Item {
     return Util.shellQuote(script) + " " + Util.shellQuote(desktop)
   }
 
-  // One DE-hides scan per summon is enough: the instance is short-lived
-  // (keepLoaded: false) and enumeration always precedes any app row.
+  // The shell facade already filters hidden entries (AppLibrary.isHiddenEntry),
+  // so the private DE scan only exists for the fallback path. Run it once per
+  // shell lifetime there: hidden entries change rarely, and the configured
+  // hide file is watched separately.
   function refreshHiddenEntries() {
+    if (root.appLibrary) return
     if (!root.hiddenEntriesScanned && !hiddenEntryScan.running) hiddenEntryScan.running = true
   }
 
@@ -1156,6 +1545,7 @@ Item {
   property var pendingIconIndex: ({})
   property var pendingIconScore: ({})
   property bool iconIndexScanned: false
+  property bool iconIndexGraceElapsed: false
 
   function iconIndexScanCommand() {
     // List app/device icons across the XDG icon dirs and /usr/share/pixmaps
@@ -1209,9 +1599,14 @@ Item {
     }
   }
 
-  // One scan per summon is enough: the instance is short-lived
-  // (keepLoaded: false) and enumeration always precedes any icon lookup.
+  // Bare icon names: the private name→file index is a fallback for hosts
+  // whose shell facade cannot resolve icons, not a startup chore. The host
+  // injects `shell` just after the item is created, but `shell.appLibrary`
+  // populates a moment later (verified live), so give the facade a short
+  // grace before deciding it is unavailable.
   function refreshIconIndex() {
+    if (root.appLibrary) return
+    if (!root.shell || !root.iconIndexGraceElapsed) return
     if (!root.iconIndexScanned && !iconIndexScan.running) iconIndexScan.running = true
   }
 
@@ -1512,6 +1907,8 @@ Item {
   }
 
   function openEditor() {
+    // A late dmenu result write must not close the editor opened after it.
+    root.requestSerial += 1
     if (!root.rowsLoaded) { root.editorPending = true; root.opened = true; return }
     root.editorPending = false
     root.editorOpen = true
@@ -1969,19 +2366,31 @@ Item {
       var line = lines[i].trim()
       if (!line) continue
       var parts = line.split("\t")
-      var label = parts[0] || ""
-      var value = parts[1] || parts[0] || ""
+      var rawLabel = parts[0] || ""
+      // Snapshot rows are "Snapshot N (description)"; split the human title
+      // from the long description the same way the stock menu does.
+      var titleParts = providerKey === "snapshots"
+        ? WheelModel.snapshotTitleParts(rawLabel) : [rawLabel, ""]
+      var label = spec.labelFor ? spec.labelFor(titleParts[0]) : titleParts[0]
+      var value = parts[1] || rawLabel || ""
       var current = parts[2] || ""
       if (!label) continue
+      // Distinct values can slugify alike — Fira Code and Fira-Code both give
+      // fira-code — and a repeated id is dropped, which would silently lose a
+      // row from the list. Nudge it until it is the row's own.
       var rowId = menuId + "." + root.slugify(value)
       while (takenIds[rowId]) rowId += "-"
       takenIds[rowId] = true
       providerRows.push({
         id: rowId, parent: menuId, kind: "action",
         icon: (value === current) ? "✓" : (spec.icon || ""),
-        label: label, title: "", target: "", description: "",
+        label: label, title: "", target: "", description: titleParts[1],
+        snapshotTitle: providerKey === "snapshots" ? rawLabel : "",
         action: spec.actionFor(value),
         provider: "", aliases: [], when: "", checked: "", order: 0,
+        // A fourth field is a search-only name (languages ship their English
+        // name); the raw label stays searchable too when labelFor rewrote it.
+        searchTerms: (parts[3] ? [parts[3]] : []).concat(label !== rawLabel ? [rawLabel] : []),
         generated: true
       })
     }
@@ -2025,7 +2434,7 @@ Item {
     if (guardProc.running) { root.guardsPending = true; return }
     root.guardsPending = false
     var script = WheelModel.guardScript(root.items)
-    if (!script) { root.whenResults = ({}); root.checkedResults = ({}); root.rebuildWheel(); return }
+    if (!script) { root.whenResults = ({}); root.checkedResults = ({}); root.disabledResults = ({}); root.rebuildWheel(); return }
     guardProc.collected = ""
     guardProc.command = ["bash", "-lc", script]
     guardProc.running = true
@@ -2064,6 +2473,20 @@ Item {
     }
   }
 
+  // One grace period covers the gap between `shell` injection and
+  // `shell.appLibrary` being populated. After it, a host that still has no
+  // facade gets the private index; a facade-equipped host never scans.
+  Timer {
+    id: iconIndexGrace
+    interval: 1500
+    repeat: false
+    running: true
+    onTriggered: {
+      root.iconIndexGraceElapsed = true
+      root.refreshIconIndex()
+    }
+  }
+
   Process {
     id: hiddenEntryScan
     property string collected: ""
@@ -2085,6 +2508,116 @@ Item {
     onLoadFailed: root.loadConfiguredHides("")
   }
 
+  // ---- dmenu request plumbing ----
+  // Each --on-change toggle queues its command; the queue keeps the last
+  // confirmed selection so a failed change restores the checkmarks instead
+  // of leaving the list claiming something the system refused.
+  Process {
+    id: selectionProc
+    property int serial: 0
+    property string changeKey: ""
+    property var selected: []
+    property var queue: []
+    property string collected: ""
+
+    function requestedSelection() {
+      for (var i = queue.length - 1; i >= 0; i--) {
+        if (queue[i].key === root.dmenuChangeKey) return queue[i].selected
+      }
+      if (running && changeKey === root.dmenuChangeKey) return selected
+      return root.dmenuSelected
+    }
+
+    function enqueue(values) {
+      var nextSelected = WheelModel.dmenuSelections(root.dmenuOptions, values, true)
+      queue = queue.concat([{
+        serial: root.requestSerial, key: root.dmenuChangeKey, selected: nextSelected,
+        command: root.dmenuOnChange.concat([JSON.stringify(nextSelected)])
+      }])
+      if (!running) startNext()
+    }
+
+    function startNext() {
+      if (queue.length === 0) return
+      var change = queue[0]
+      queue = queue.slice(1)
+      serial = change.serial
+      changeKey = change.key
+      selected = change.selected
+      collected = ""
+      command = change.command
+      running = true
+    }
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: selectionProc.collected = text
+    }
+    onExited: function(exitCode) {
+      if (changeKey === root.dmenuChangeKey && root.dmenuActive && root.dmenuOnChange.length > 0) {
+        if (exitCode === 0) {
+          var applied = selected
+          if (collected.trim()) {
+            try { applied = JSON.parse(collected) } catch (error) { applied = root.dmenuSelected }
+          }
+          if (Array.isArray(applied))
+            root.dmenuSelected = WheelModel.dmenuSelections(root.dmenuOptions, applied, true)
+          root.dmenuSaved = root.dmenuSelected
+        } else {
+          root.dmenuSelected = root.dmenuSaved
+        }
+        root.updateDmenuChecks()
+      }
+      startNext()
+    }
+  }
+
+  Process {
+    id: resultProc
+    onExited: {
+      if (root.applySerial === root.requestSerial)
+        root.opened = false
+    }
+  }
+
+  // Keep keybinding records warm so SUPER+K opens on the first frame with no
+  // subprocess in the open path. Refreshed on every real open too.
+  Process {
+    id: keybindingsProc
+    property string collected: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: keybindingsProc.collected = text
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode === 0 && exitStatus === 0 && keybindingsProc.collected.length > 0) {
+        var firstLoad = !root.keybindingsLoaded
+        if (keybindingsProc.collected !== root.keybindingsRaw) {
+          var parsed = WheelModel.parseKeybindingsRecords(keybindingsProc.collected)
+          root.keybindingsRaw = keybindingsProc.collected
+          root.keybindingsEntries = parsed.entries
+          root.keybindingsOptions = parsed.options
+          root.keybindingsLoaded = true
+          if (root.opened && root.mode === "keybindings") {
+            root.dmenuOptions = root.keybindingsOptions
+            root.rebuildDmenuRows()
+          }
+        } else if (firstLoad) {
+          root.keybindingsLoaded = true
+        }
+      }
+      if (root.keybindingsRefreshPending) Qt.callLater(function() { root.refreshKeybindings() })
+    }
+  }
+
+  Timer {
+    id: keybindingsPreloadTimer
+    interval: 1000
+    repeat: false
+    running: true
+    onTriggered: root.refreshKeybindings()
+  }
+
   Process {
     id: guardProc
     property string collected: ""
@@ -2098,6 +2631,7 @@ Item {
       }
       var nextWhen = ({})
       var nextChecked = ({})
+      var nextDisabled = ({})
       var lines = guardProc.collected.split("\n")
       for (var i = 0; i < lines.length; i++) {
         var line = lines[i].trim()
@@ -2112,9 +2646,11 @@ Item {
         var tag = rest.substring(tagAt + 1)
         if (tag === "w") nextWhen[gid] = value
         else if (tag === "c") nextChecked[gid] = value
+        else if (tag === "d") nextDisabled[gid] = value
       }
       root.whenResults = nextWhen
       root.checkedResults = nextChecked
+      root.disabledResults = nextDisabled
       if (root.opened) { root.rebuildWheel(); root.wheelSerial++ }
       if (root.guardsPending) Qt.callLater(function() { root.evaluateGuards() })
     }
@@ -2132,7 +2668,7 @@ Item {
     path: root.defaultMenuPath
     watchChanges: true
     printErrors: false
-    onLoaded: { root.defaultMenuItems = root.parseMenuJsonc(text()); root.defaultReported = true; root.rebuildItemsFromSources() }
+    onLoaded: { root.defaultMenuItems = WheelModel.keepMenuRows(root.defaultMenuItems, text(), true); root.defaultReported = true; root.rebuildItemsFromSources() }
     onLoadFailed: { root.defaultMenuItems = []; root.defaultReported = true; root.rebuildItemsFromSources() }
     onFileChanged: reload()
   }
@@ -2142,8 +2678,7 @@ Item {
     watchChanges: true
     printErrors: false
     onLoaded: {
-      var parsed = root.parseMenuJsonc(text())
-      root.userMenuItems = parsed
+      root.userMenuItems = WheelModel.keepMenuRows(root.userMenuItems, text(), false)
       root.userRawItems = root.parseRawMenuJsonc(text())
       // Check top-level settings for wheelDesign
       try {
@@ -2163,7 +2698,7 @@ Item {
   // ---- wheel surface ----
   PanelWindow {
     id: panel
-    visible: root.opened && root.rowsLoaded
+    visible: root.opened && (root.dmenuActive || root.rowsLoaded)
     anchors { top: true; bottom: true; left: true; right: true }
     color: "transparent"
     WlrLayershell.namespace: "oma-wheel"
@@ -2182,6 +2717,8 @@ Item {
 
     // Breadcrumb above the wheel.
     Column {
+      id: breadcrumb
+      visible: !root.dmenuActive
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.top: parent.top
       anchors.topMargin: Style.gapsOut + Style.space(24)
@@ -2210,6 +2747,7 @@ Item {
       id: wheelHolder
       width: root.wheelSize
       height: root.wheelSize
+      visible: !root.dmenuActive
       anchors.centerIn: parent
       transformOrigin: Item.Center
 
@@ -2653,6 +3191,7 @@ Item {
 
     // Hint bar.
     Text {
+      visible: !root.dmenuActive
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.bottom: parent.bottom
       anchors.bottomMargin: Style.gapsOut + Style.space(20)
@@ -2666,7 +3205,7 @@ Item {
 
     // Empty state.
     Text {
-      visible: root.currentRows.length === 0
+      visible: !root.dmenuActive && root.currentRows.length === 0
       anchors.centerIn: parent
       textFormat: Text.PlainText
       text: "Nothing here yet"
@@ -2674,6 +3213,165 @@ Item {
       opacity: 0.7
       font.family: Style.fontFamily
       font.pixelSize: Style.font.title
+    }
+
+    // ---- dmenu surface: select / input / keybindings ----
+    // A plain themed list rather than the wheel. The wheel's own look is
+    // untouched; this only appears for omarchy-menu-select/input/keybindings
+    // payloads, which stock's dmenu helpers rely on.
+    Item {
+      id: dmenuLayer
+      anchors.fill: parent
+      visible: root.dmenuActive
+      z: 30
+
+      Item {
+        id: dmenuKeyCatcher
+        anchors.fill: parent
+        Keys.onPressed: function(event) { root.handleDmenuKey(event) }
+      }
+
+      Rectangle {
+        id: dmenuCard
+        anchors.centerIn: parent
+        width: Math.min(Style.space(root.dmenuWidth), parent.width - Style.gapsOut * 2)
+        height: Math.min(root.dmenuCardHeight(), parent.height - Style.gapsOut * 2)
+        radius: root.cornerRadius
+        color: root.background
+        border.width: 1
+        border.color: root.border
+
+        // Keep clicks on the card from reaching the dismiss scrim below.
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
+
+        Column {
+          anchors.fill: parent
+          anchors.margins: Style.space(18)
+          spacing: Style.space(8)
+
+          Text {
+            width: parent.width
+            textFormat: Text.PlainText
+            text: root.dmenuPrompt
+            color: root.foreground
+            opacity: 0.7
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.body
+            elide: Text.ElideRight
+          }
+
+          Item {
+            width: parent.width
+            height: Style.space(36)
+
+            Rectangle {
+              anchors.fill: parent
+              radius: Math.max(2, root.cornerRadius / 2)
+              color: Util.alpha(root.foreground, 0.06)
+            }
+
+            FilterInput {
+              id: dmenuFilterInput
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              keyHandler: dmenuKeyCatcher
+              color: root.foreground
+              font.family: Style.fontFamily
+              font.pixelSize: Style.font.heading
+              onTextEdited: {
+                root.dmenuQuery = text
+                root.rebuildDmenuRows()
+              }
+            }
+
+            Text {
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(10)
+              verticalAlignment: Text.AlignVCenter
+              visible: !root.dmenuQuery && !dmenuFilterInput.preeditText
+              textFormat: Text.PlainText
+              text: root.mode === "input" ? "Type a value…" : "Type to filter…"
+              color: root.foreground
+              opacity: 0.4
+              font.family: Style.fontFamily
+              font.pixelSize: Style.font.heading
+            }
+          }
+
+          ListView {
+            id: dmenuList
+            width: parent.width
+            height: root.mode === "input" ? 0 : root.dmenuRowsHeight()
+            visible: root.mode !== "input"
+            clip: true
+            model: root.dmenuRows
+            boundsBehavior: Flickable.StopAtBounds
+            currentIndex: root.dmenuIndex
+
+            delegate: Rectangle {
+              width: ListView.view.width
+              height: root.dmenuRowHeight
+              radius: Math.max(2, root.cornerRadius / 3)
+              color: index === root.dmenuIndex ? root.selectionFill : "transparent"
+
+              Text {
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(10)
+                anchors.right: detailText.visible ? detailText.left : parent.right
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: (modelData.icon ? modelData.icon + "  " : "") + modelData.label
+                color: index === root.dmenuIndex ? root.contentOn(root.selectionFill) : root.foreground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: detailText
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width * 0.45
+                visible: !!modelData.detail
+                textFormat: Text.PlainText
+                text: modelData.detail || ""
+                color: root.foreground
+                opacity: index === root.dmenuIndex ? 0.8 : 0.5
+                horizontalAlignment: Text.AlignRight
+                elide: Text.ElideRight
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.dmenuIndex = index
+                  root.activateDmenuRow(index)
+                }
+              }
+            }
+          }
+
+          Text {
+            width: parent.width
+            visible: root.mode !== "input" && root.dmenuRows.length === 0
+            textFormat: Text.PlainText
+            text: root.mode === "keybindings" && !root.keybindingsLoaded
+              ? "Loading keybindings…"
+              : (root.dmenuQuery ? "No matches for “" + root.dmenuQuery + "”" : "Nothing here yet")
+            color: root.foreground
+            opacity: 0.65
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.body
+            horizontalAlignment: Text.AlignHCenter
+          }
+        }
+      }
     }
 
     // ---- wheel editor overlay (edits the user extension file only) ----

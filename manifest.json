@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "oma.wheel",
   "name": "OmaWheel",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "author": "Compourri",
   "license": "MIT",
   "description": "Weapon-wheel style radial menu for Omarchy. Auto-populates from omarchy-menu.jsonc like the built-in menu.",
@@ -17,9 +17,9 @@
     "menu",
     "bar-widget"
   ],
-  "replaces": [
-    "omarchy.menu"
-  ],
+  "omarchy": {
+    "clonedFrom": "omarchy.menu"
+  },
   "barWidget": {
     "defaultSection": "left"
   },

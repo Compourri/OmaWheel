@@ -19,10 +19,16 @@ like the Omarchy menu.
 - **Auto-populates like `omarchy.menu`.** Reads the same sources — stock
   `default/omarchy/omarchy-menu.jsonc` plus
   `~/.config/omarchy/extensions/omarchy-menu.jsonc` — merges them the same
-  way, evaluates the same `when:` / `checked:` guards in one batched bash
-  process, and serves the same providers (`apps` native via
-  `shell.appLibrary`, plus `fonts` / `power-profiles` bash enumerations).
+  way, evaluates the same `when:` / `checked:` / `disabled:` guards in one
+  batched bash process, and serves the same providers (`apps` native via
+  `shell.appLibrary`, plus `fonts` / `power-profiles` / `kernels` /
+  `languages` / `snapshots` bash enumerations).
   No separate wheel config to maintain.
+- **Stand-in for `omarchy.menu`.** The panel kind can replace the stock
+  menu (`omarchy.clonedFrom`), so `omarchy-menu-select`,
+  `omarchy-menu-input` and the `SUPER + K` keybindings list keep working
+  — the wheel answers their `select` / `input` / `keybindings` payloads
+  with a plain themed list, and everything else stays a wheel.
 - **Theme-conscious.** All colors come from the central `[menu]` section
   (`Color.menu.*`), geometry/typography from `Style.*` tokens, borders via
   `Border.surfaceSpec("menu", …)`. Switching Omarchy themes restyles the
@@ -59,7 +65,8 @@ External dependencies (all stock on Omarchy, no network, no sudo, no
 background services): `bash`, `python3` (stdlib only), `gtk-launch` (app
 launching, via `uwsm-app`), `gsettings` (icon theme detection),
 `powerprofilesctl` plus the `omarchy-font-*` / `omarchy-powerprofiles-*`
-helpers (fonts and power-profiles providers).
+helpers, and `omarchy-kernel` / `omarchy-language` / `omarchy-snapshot`
+for their providers.
 
 ## Install
 
@@ -67,7 +74,8 @@ helpers (fonts and power-profiles providers).
 # 1. Clone as a user plugin (folder name must match manifest id)
 git clone https://github.com/Compourri/OmaWheel ~/.config/omarchy/plugins/oma.wheel
 
-# 2. Rescan + enable
+# 2. Rescan + enable. OmaWheel declares omarchy.clonedFrom=omarchy.menu,
+# so enabling it hides the stock menu (and restores it on disable).
 omarchy-shell shell rescanPlugins
 omarchy plugin enable oma.wheel
 
@@ -119,6 +127,7 @@ omarchy-shell shell summon oma.wheel '{"menu":"style.theme"}'
 omarchy-shell shell summon oma.wheel '{"menu":"apps.graphics"}'  # provider submenus resolve once enumerated
 omarchy-shell shell hide oma.wheel
 omarchy-shell shell call oma.wheel ping x
+omarchy-shell shell call oma.wheel debugOpenState x   # mode/request diagnostics
 omarchy-shell shell summon oma.wheel '{"edit":true}'   # wheel editor
 ```
 
@@ -155,26 +164,32 @@ omarchy.menu JSONC ─┬─► defaultMenuFile (FileView, watchChanges)
                     visibleChildren(activeMenu) → currentRows → ring
                               │ providersLoaded per submenu
                               ▼
-                    apps (appscan.py fallback) / fonts / power-profiles
+                    apps (appscan.py fallback) / fonts / power-profiles /
+                    kernels / languages / snapshots
 ```
 
-`WheelModel.js` is a verbatim port of the first-party `MenuModel.js`
-pure-logic layer (JSONC strip, normalize, merge, `resolveRoute`,
-`isVisible`, guards script builder, provider row swapping) so the wheel
-can never drift from the stock menu's semantics. Only the presentation
-layer (`Menu.qml`) is new: Canvas wedge sectors + rim icons + hub readout,
-instead of the stock vertical list.
+`WheelModel.js` tracks the first-party `MenuModel.js` pure-logic layer
+(JSONC strip, normalize, keep-last-good rows, merge, `resolveRoute`,
+`isVisible`, guards script builder incl. `disabled:`, provider row
+swapping, dmenu/keybinding helpers) so the wheel cannot drift from the
+stock menu's semantics. Only a handful of wheel-specific additions live
+on top (Island hijack scrubbing, glyph ink sizing). The presentation
+layer (`Menu.qml`) is new: Canvas wedge sectors + rim icons + hub
+readout instead of the stock vertical list, plus the plain
+select/input/keybindings list that answers the stock menu contract.
 
 `appscan.py` enumerates XDG `.desktop` files (user → system → flatpak)
 into `<id>\t<Name>\t<GenericName>\t<Icon>\t<Keywords>\t<Categories>`
 rows as the last-resort backend; the primary path reads
 `DesktopEntries.applications` synchronously (no spawn), launching via
-`uwsm-app -- gtk-launch`. Bare icon names resolve exactly like the stock
-menu: absolute paths direct, then a bash-scanned name → file index
+`uwsm-app -- gtk-launch`. Bare icon names resolve through
+`appLibrary.iconSource()` when the shell facade is present; without it
+the wheel falls back to absolute paths, a bash-scanned name → file index
 (verbatim port of the stock `AppLibrary` scan — covers icons Qt's themed
 lookup misses — plus a `-bin` suffixed fallback for repackaged binaries
-whose desktop `Icon` drops the suffix), then `Quickshell.iconPath`. One
-divergence inside the index: large author PNGs (≥256px) win
+whose desktop `Icon` drops the suffix), then `Quickshell.iconPath`. When
+the facade exists the private scan is skipped entirely. One
+divergence inside the fallback index: large author PNGs (≥256px) win
 over SVGs, because QtSvg mangles some detailed SVGs into blobs
 (PdfCraft's lion loses all dark detail and its clip-path) while the
 shipped raster is correct. Stock-hidden apps stay hidden:
@@ -187,24 +202,23 @@ each category opens its own sub-wheel.
 
 ## Host quirks discovered (verified live via `debugApps`)
 
-- **`shell.appLibrary` facade is null.** The shell docs promise menu
-  plugins an application-library facade, but `debugApps`
-  (`omarchy-shell shell call oma.wheel debugApps x`) reports
-  `appLibraryNull: true` on this host — for fresh summoned instances
-  and a minimal probe plugin alike. Hence the `appscan.py` fallback.
-  The native path is kept first: if the facade ever becomes non-null,
-  the wheel uses it (hidden-entry filtering, launch feedback) with no
-  code change.
-- **`keepLoaded: false` is load-bearing.** With `keepLoaded: true` the
-  instance is created during shell startup and never receives the
-  `shell` injection (`shellNull: true`); loaded at summon time it does.
-  Until the host fixes startup-time injection, the wheel loads per
-  summon (slightly slower cold open, always correct).
-- **Cold-open route race.** A non-kept instance is born with empty
-  items; `open()` can arrive before either JSONC `FileView` reports.
-  Routes requested early are stashed in `pendingRoute` and the merge
-  waits for *both* sources (`defaultReported && userReported`) before
-  resolving — otherwise a half-merge mis-resolves deep links to root.
+- **`shell.appLibrary` facade works now.** Earlier Omarchy 4.5 builds
+  handed menu plugins `appLibraryNull: true`; the current shipped shell
+  injects it (verified: 76 entries, icons included), so the native
+  `DesktopEntries` path is primary and `appscan.py` is only the
+  fallback for hosts where the facade is still absent. When the facade
+  exists the wheel skips its private icon-index scan entirely — the
+  shell already resolves icons and rescans when apps change.
+- **`keepLoaded: true` is safe now.** The old host left startup-created
+  instances without the `shell` injection. The current shell injects it
+  for kept-loaded panels too (verified: `shellNull: false`,
+  `appLibraryNull: false`), so the wheel stays warm between summons.
+- **Cold-open route race.** A freshly created instance is born with
+  empty items, and `open()` can arrive before either JSONC `FileView`
+  reports (this mattered more on the old per-summon host). Routes
+  requested early are stashed in `pendingRoute` and the merge waits for
+  *both* sources (`defaultReported && userReported`) before resolving —
+  otherwise a half-merge mis-resolves deep links to root.
 - **Rescan ≠ reload.** `rescanPlugins` and file-watch hot-reload do not
   reliably replace running plugin code; test code changes with
   `omarchy restart shell`.

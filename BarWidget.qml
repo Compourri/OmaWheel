@@ -19,7 +19,11 @@ BarWidget {
     onPressed: function(button) {
       if (!root.bar) return
       if (button === Qt.RightButton) root.bar.run("xdg-terminal-exec")
-      else root.bar.run("omarchy-shell shell toggle oma.wheel '{\"menu\":\"root\"}'")
+      // Toggle in-process when the bar exposes the shell API: no spawned
+      // omarchy-shell per click. Fall back to the CLI when it does not.
+      else if (!root.bar.shell || typeof root.bar.shell.toggle !== "function"
+               || !root.bar.shell.toggle("oma.wheel", JSON.stringify({ menu: "root" })))
+        root.bar.run("omarchy-shell shell toggle oma.wheel '{\"menu\":\"root\"}'")
     }
   }
 }
